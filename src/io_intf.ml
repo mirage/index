@@ -7,13 +7,42 @@ module type S = sig
 
   val v :
     ?flush_callback:(unit -> unit) ->
+    ?log_entry_size:int ->
     fresh:bool ->
     generation:int63 ->
     fan_size:int63 ->
     string ->
     t
+  (** [v ?flush_callback ?log_entry_size ~fresh ~generation ~fan_size path]
+      opens the file [path] for reading and writing.
 
-  val v_readonly : string -> (t, [ `No_file_on_disk ]) result
+      [log_entry_size] tells that the file is a log of entries of this size. The
+      last entries of a log can be lost in a crash, after its header was
+      written. If the file holds less data than its header announces, it is
+      opened with its complete entries only, with a warning, and its header is
+      fixed. The recovery only looks at the size of the file: there are no
+      checksums, so bytes that were never written, such as zeros at the end of
+      the file, are taken as entries.
+
+      A file shorter than the header itself has no entry: it was created just
+      before a crash. It is reset to an empty file, with a warning. Index
+      creates its log empty, and its data file empty at the first merge, or the
+      first one after a [clear]. The merged data reaches the disk only by a
+      rename, after an fsync. So such a data file can only come from a crash
+      during such a merge, and the log still holds all the bindings then.
+
+      Unless [fresh] is true, an existing file raises [Corrupted] if its version
+      is not supported, or if it is not a log and is shorter than its header
+      says. *)
+
+  val v_readonly :
+    ?log_entry_size:int -> string -> (t, [ `No_file_on_disk ]) result
+  (** [v_readonly ?log_entry_size path] opens the file [path] for reading. Like
+      {!v}, but the header of a log is not fixed: [Header.get] gives the end of
+      its complete entries instead. It is [Error `No_file_on_disk] if there is
+      no file [path], or if the file is shorter than the header: a read-write
+      instance may be creating it, and it has no entry. *)
+
   val offset : t -> int63
   val read : t -> off:int63 -> len:int -> bytes -> int
 

@@ -85,13 +85,36 @@ let printer () =
     "printer" "Index.Corrupted: file: problem"
     (Printexc.to_string (I.Corrupted "file: problem"))
 
-(** Opening an index whose log is shorter than its header says raises
-    [Corrupted]. *)
+(** A log whose last entry was lost in a crash, after its header was written, is
+    opened with its complete entries. A read-only instance leaves the file as it
+    is, a read-write instance fixes its header. *)
 let truncated_log () =
-  let root, _ = make_index ~merge:false 10 in
-  truncate (Layout.log ~root) (entry_size / 2);
-  check_corrupted ~root "read-write" (fun () -> open_index ~readonly:false root);
-  check_corrupted ~root "read-only" (fun () -> open_index ~readonly:true root)
+  let root, bindings = make_index ~merge:false 10 in
+  let path = Layout.log ~root in
+  truncate path (entry_size / 2);
+  let header_offset () = Int63.to_int (with_raw path Raw.Offset.get) in
+  let complete = List.filteri (fun i _ -> i < 9) bindings in
+  let lost, _ = List.nth bindings 9 in
+  let check_recovered t =
+    check_bindings t complete;
+    Index.check_not_found t lost
+  in
+  let t = open_index ~readonly:true root in
+  check_recovered t;
+  Index.sync t;
+  check_recovered t;
+  Index.close t;
+  Alcotest.(check int) "read-only: header" (10 * entry_size) (header_offset ());
+  let t = open_index ~readonly:false root in
+  check_recovered t;
+  Alcotest.(check int) "read-write: header" (9 * entry_size) (header_offset ());
+  let k = Key.v () and v = Value.v () in
+  Index.replace t k v;
+  Index.close t;
+  let t = open_index ~readonly:true root in
+  check_recovered t;
+  Index.check_binding t k v;
+  Index.close t
 
 (** When the data file is truncated after the index was opened, the reads that
     reach the missing entries raise [Corrupted]. *)
@@ -119,6 +142,43 @@ let partial_entry () =
   shift_offset (Layout.log ~root) (-1);
   check_corrupted ~root "read-write" (fun () -> open_index ~readonly:false root);
   check_corrupted ~root "read-only" (fun () -> open_index ~readonly:true root)
+
+(** Opening an index whose data file is shorter than its header says raises
+    [Corrupted]. *)
+let truncated_data_at_open () =
+  let root, _ = make_index ~merge:true 100 in
+  truncate (Layout.data ~root) entry_size;
+  check_corrupted ~root "read-write" (fun () -> open_index ~readonly:false root);
+  check_corrupted ~root "read-only" (fun () -> open_index ~readonly:true root)
+
+(** Opening an index whose data file announces a fan larger than the file raises
+    [Corrupted], without reading it. *)
+let fan_too_large () =
+  let root, _ = make_index ~merge:true 100 in
+  let path = Layout.data ~root in
+  List.iter
+    (fun size ->
+      with_raw path (fun raw -> Raw.Fan.set_size raw size);
+      check_corrupted ~root "read-write" (fun () ->
+          open_index ~readonly:false root);
+      check_corrupted ~root "read-only" (fun () ->
+          open_index ~readonly:true root))
+    [ Int63.shift_left Int63.one 40; Int63.max_int ]
+
+(** The fan-out is read with the size of the fan checked when the file was
+    opened, even if the header changes later. *)
+let fan_size_checked () =
+  let root, _ = make_index ~merge:true 100 in
+  let path = Layout.data ~root in
+  match IO.v_readonly path with
+  | Error `No_file_on_disk -> Alcotest.fail "no data file"
+  | Ok io ->
+      Fun.protect ~finally:(fun () -> IO.close io) @@ fun () ->
+      let fan = IO.get_fanout io in
+      with_raw path (fun raw ->
+          Raw.Fan.set_size raw
+            (Int63.add (Raw.Fan.get_size raw) (Int63.of_int entry_size)));
+      Alcotest.(check string) "fan-out" fan (IO.get_fanout io)
 
 (** Opening an index whose data file announces a length which is not a multiple
     of the size of the entries raises [Corrupted]. *)
@@ -315,11 +375,191 @@ let read_after_end () =
   check_raises_corrupted ~path "read" (fun () ->
       IO.read io ~off:(Int63.of_int 10) ~len:1 (Bytes.create 1))
 
+(* [write_log_async ~root bindings] writes [bindings] in the [log_async] file of
+   the index [root], as a merge does. *)
+let write_log_async ~root bindings =
+  let path = Layout.log_async ~root in
+  let io = IO.v ~fresh:true ~generation:Int63.zero ~fan_size:Int63.zero path in
+  List.iter
+    (fun (k, v) -> IO.append io (Key.encode k ^ Value.encode v))
+    bindings;
+  IO.flush io;
+  IO.close io
+
+(** A [log_async] file whose last entry was lost in a crash is opened with its
+    complete entries, by read-only and read-write instances. *)
+let truncated_log_async () =
+  let root, bindings = make_index ~merge:false 10 in
+  let async_bindings = List.init 3 (fun _ -> (Key.v (), Value.v ())) in
+  let path = Layout.log_async ~root in
+  write_log_async ~root async_bindings;
+  truncate path (entry_size / 2);
+  let complete = bindings @ List.filteri (fun i _ -> i < 2) async_bindings in
+  let lost, _ = List.nth async_bindings 2 in
+  let check readonly =
+    let t = open_index ~readonly root in
+    check_bindings t complete;
+    Index.check_not_found t lost;
+    Index.close t
+  in
+  check true;
+  check false
+
+(* [set_version path s] writes [s] as the version of the file [path]. *)
+let set_version path s = with_raw path (fun raw -> Raw.Version.set raw s)
+
+(* [mkdir_p dir] creates the directory [dir] and its missing parents. *)
+let rec mkdir_p dir =
+  if not (Sys.file_exists dir) then (
+    mkdir_p (Filename.dirname dir);
+    Unix.mkdir dir 0o755)
+
+(* [set_size path size] creates the file [path] if needed, and sets its size
+   to [size]. *)
+let set_size path size =
+  let fd = Unix.openfile path Unix.[ O_WRONLY; O_CREAT; O_CLOEXEC ] 0o600 in
+  Fun.protect
+    ~finally:(fun () -> Unix.close fd)
+    (fun () -> Unix.ftruncate fd size)
+
+(** A file shorter than its header has no entry: it was probably created just
+    before a crash. A read-only instance sees it as empty, and a read-write
+    instance resets it. A file with an unsupported version raises [Corrupted].
+    No file is left open. *)
+let invalid_header () =
+  let sizes = [ 0; 10 ] in
+  (* [check_open name root ~readonly f] opens the index [root], calls [f] on
+     it, closes it, and checks that no file is left open. *)
+  let check_open name root ~readonly f =
+    let files = open_files () in
+    let t = open_index ~readonly root in
+    f t;
+    Index.close t;
+    Alcotest.(check int) (name ^ ": open files") files (open_files ())
+  in
+  (* A log is created when an index is created. *)
+  List.iter
+    (fun size ->
+      let root = Context.fresh_name "corrupted" in
+      let path = Layout.log ~root in
+      mkdir_p (Filename.dirname path);
+      set_size path size;
+      let name = Fmt.str "log of %d bytes" size in
+      let k = Key.v () and v = Value.v () in
+      check_open (name ^ ", read-only") root ~readonly:true (fun t ->
+          Index.check_not_found t k);
+      check_open (name ^ ", read-write") root ~readonly:false (fun t ->
+          Index.replace t k v);
+      Alcotest.(check int)
+        (name ^ ": size after the reset")
+        (32 + entry_size) (Unix.stat path).Unix.st_size;
+      check_open (name ^ ", read-only after the reset") root ~readonly:true
+        (fun t -> Index.check_binding t k v))
+    sizes;
+  (* A [log_async] file is created when a merge starts. *)
+  List.iter
+    (fun size ->
+      let root, bindings = make_index ~merge:true 100 in
+      let path = Layout.log_async ~root in
+      set_size path size;
+      let name = Fmt.str "log_async of %d bytes" size in
+      check_open (name ^ ", read-only") root ~readonly:true (fun t ->
+          check_bindings t bindings);
+      check_open (name ^ ", read-write") root ~readonly:false (fun t ->
+          check_bindings t bindings);
+      (* The read-write instance moves the entries of the [log_async] file to
+         the log, and removes it. *)
+      Alcotest.(check bool) (name ^ ": removed") false (Sys.file_exists path))
+    sizes;
+  (* A data file is created at the first merge, and replaced at its end. The
+     bindings are still in the log. *)
+  List.iter
+    (fun size ->
+      let root, bindings = make_index ~merge:false 100 in
+      let path = Layout.data ~root in
+      set_size path size;
+      let name = Fmt.str "data of %d bytes" size in
+      check_open (name ^ ", read-only") root ~readonly:true (fun t ->
+          check_bindings t bindings);
+      check_open (name ^ ", read-write") root ~readonly:false (fun t ->
+          check_bindings t bindings);
+      Alcotest.(check int)
+        (name ^ ": size after the reset")
+        32 (Unix.stat path).Unix.st_size;
+      check_open (name ^ ", read-only after the reset") root ~readonly:true
+        (fun t -> check_bindings t bindings))
+    sizes;
+  List.iter
+    (fun (name, file) ->
+      let root, _ = make_index ~merge:true 100 in
+      set_version (file ~root) "00000002";
+      let name = name ^ " with an unsupported version" in
+      check_corrupted ~root (name ^ ", read-write") (fun () ->
+          open_index ~readonly:false root);
+      check_corrupted ~root (name ^ ", read-only") (fun () ->
+          open_index ~readonly:true root))
+    [ ("log", Layout.log); ("data", Layout.data) ]
+
+(** A read-only [sync] that finds a data file with an unsupported version raises
+    [Corrupted] each time, without leaving the file open. *)
+let ro_sync_bad_version () =
+  let root, _ = make_index ~merge:true 100 in
+  let files = open_files () in
+  let t = open_index ~readonly:true root in
+  let path = Layout.data ~root in
+  set_version path "00000002";
+  bump_generation (Layout.log ~root);
+  for _ = 1 to 3 do
+    check_raises_corrupted ~path "sync" (fun () -> Index.sync t)
+  done;
+  Index.close t;
+  Alcotest.(check int) "open files" files (open_files ())
+
+(** Reading the header or the fan-out of a file that became shorter than its
+    header, after it was opened, raises [Corrupted]. *)
+let header_after_truncation () =
+  let root, _ = make_index ~merge:true 100 in
+  let path = Layout.data ~root in
+  let io = Result.get_ok (IO.v_readonly path) in
+  Fun.protect ~finally:(fun () -> IO.close io) @@ fun () ->
+  Unix.truncate path 10;
+  check_raises_corrupted ~path "header" (fun () -> IO.Header.get io);
+  check_raises_corrupted ~path "generation" (fun () -> IO.get_generation io);
+  check_raises_corrupted ~path "fan-out" (fun () -> IO.get_fanout io)
+
+(** A read-only [sync] that finds its log, or its [log_async] file, shorter than
+    its header raises [Corrupted]. Once a read-write instance resets the file,
+    the next [sync] works. *)
+let ro_sync_truncated_header () =
+  let check ~file ~bindings ~lost root =
+    let path = file ~root in
+    let files = open_files () in
+    let t = open_index ~readonly:true root in
+    check_bindings t (bindings @ lost);
+    Unix.truncate path 10;
+    check_raises_corrupted ~path "sync" (fun () -> Index.sync t);
+    Index.close (open_index ~readonly:false root);
+    Index.sync t;
+    check_bindings t bindings;
+    List.iter (fun (k, _) -> Index.check_not_found t k) lost;
+    Index.close t;
+    Alcotest.(check int) "open files" files (open_files ())
+  in
+  let root, bindings = make_index ~merge:true 100 in
+  let async_bindings = List.init 3 (fun _ -> (Key.v (), Value.v ())) in
+  write_log_async ~root async_bindings;
+  check ~file:Layout.log_async ~bindings ~lost:async_bindings root;
+  let root, bindings = make_index ~merge:false 100 in
+  check ~file:Layout.log ~bindings:[] ~lost:bindings root
+
 let tests =
   [
     ("printer", `Quick, printer);
     ("truncated log", `Quick, truncated_log);
     ("truncated data", `Quick, truncated_data);
+    ("truncated data at open", `Quick, truncated_data_at_open);
+    ("fan too large", `Quick, fan_too_large);
+    ("fan size checked at open", `Quick, fan_size_checked);
     ("partial entry", `Quick, partial_entry);
     ("unaligned data", `Quick, unaligned_data);
     ("merge of truncated data", `Quick, merge_truncated_data);
@@ -332,4 +572,9 @@ let tests =
     ("merge lock after a failed start", `Quick, merge_lock_released);
     ("read-only sync without log", `Quick, ro_sync_without_log);
     ("read after the end", `Quick, read_after_end);
+    ("truncated log_async", `Quick, truncated_log_async);
+    ("invalid header", `Quick, invalid_header);
+    ("read-only sync and version", `Quick, ro_sync_bad_version);
+    ("header after a truncation", `Quick, header_after_truncation);
+    ("read-only sync and truncated header", `Quick, ro_sync_truncated_header);
   ]

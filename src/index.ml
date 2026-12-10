@@ -323,7 +323,7 @@ struct
       [log_async], or to fill the [log] field when they have been created before
       their RW counterpart. *)
   let try_load_log ?on_key t path =
-    match IO.v_readonly path with
+    match IO.v_readonly ~log_entry_size:Entry.encoded_size path with
     | Error `No_file_on_disk -> None
     | Ok io ->
         let log =
@@ -670,8 +670,8 @@ struct
       if readonly then if fresh then raise RO_not_allowed else None
       else
         let io =
-          IO.v ~flush_callback ~fresh ~generation:Int63.zero
-            ~fan_size:Int63.zero log_path
+          IO.v ~flush_callback ~log_entry_size:Entry.encoded_size ~fresh
+            ~generation:Int63.zero ~fan_size:Int63.zero log_path
         in
         let entries = Int63.(to_int_exn (IO.offset io / Entry.encoded_sizeL)) in
         Log.debug (fun l ->
@@ -695,8 +695,8 @@ struct
            during sync_log so there is no need to do it here. *)
       if (not readonly) && IO.exists log_async_path then
         let io =
-          IO.v ~flush_callback ~fresh ~generation ~fan_size:Int63.zero
-            log_async_path
+          IO.v ~flush_callback ~log_entry_size:Entry.encoded_size ~fresh
+            ~generation ~fan_size:Int63.zero log_async_path
         in
         on_error
           ~cleanup:(fun () -> IO.close io)
@@ -1025,7 +1025,8 @@ struct
   let reset_log_async t =
     let io =
       let log_async_path = Layout.log_async ~root:t.root in
-      IO.v ~flush_callback:t.config.flush_callback ~fresh:true
+      IO.v ~flush_callback:t.config.flush_callback
+        ~log_entry_size:Entry.encoded_size ~fresh:true
         ~generation:(Int63.succ t.generation) ~fan_size:Int63.zero
         log_async_path
     in

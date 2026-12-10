@@ -39,6 +39,7 @@ let really_read fd fd_offset length buffer =
 let fsync t = Unix.fsync t.fd
 let close t = Unix.close t.fd
 let fstat t = Unix.fstat t.fd
+let size t = Int63.of_int64 (Unix.LargeFile.fstat t.fd).st_size
 
 let unsafe_write t ~off buffer buffer_offset length =
   let buffer = Bytes.unsafe_of_string buffer in
@@ -127,8 +128,10 @@ module Fan = struct
     let buf = encode_int63 size in
     unsafe_write t ~off buf 0 8
 
-  let get t =
-    let size = Int63.to_int (get_size t) in
+  let get ?size t =
+    let size =
+      match size with Some size -> size | None -> Int63.to_int (get_size t)
+    in
     let buf = Bytes.create size in
     let n = unsafe_read t ~off:(off ++ Int63.of_int 8) ~len:size buf in
     check_read ~len:size n;

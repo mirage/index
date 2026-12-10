@@ -71,6 +71,10 @@ val fstat : t -> Unix.stats
 (** [fstat t] is the result of [Unix.fstat] on the underlying file descriptor.
     Its [st_size] includes the header. *)
 
+val size : t -> int63
+(** [size t] is the size of the file, header included. Unlike the [st_size] of
+    {!fstat}, it is exact for large files on 32-bit platforms. *)
+
 exception Not_written
 (** The exception raised when reading the header of a file that ends before the
     last byte to read: the header is missing, as in an empty file, or was only
@@ -100,8 +104,9 @@ end
 
 (** The fan, from byte 24. *)
 module Fan : sig
-  val get : t -> string
-  (** [get t] reads the length of the fan, then the fan itself. *)
+  val get : ?size:int -> t -> string
+  (** [get ?size t] reads the fan, of [size] bytes. Without [size], it first
+      reads the length of the fan. *)
 
   val set : t -> string -> unit
   (** [set t s] writes the length of [s], then [s]. The data follows the fan, so
