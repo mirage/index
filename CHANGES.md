@@ -1,3 +1,31 @@
+# Unreleased
+
+## Added
+
+- Add the exception `Index.Corrupted`, raised when a file of an index does
+  not match its header: the file is shorter than its header says, its data is
+  not made of whole entries, or a read goes past the end of the data. `v`,
+  `sync`, `find`, `mem`, `iter` and `filter` can raise it. A merge raises
+  it in its own thread: `Private.await` returns it, but `replace`, `merge`
+  and `try_merge` do not wait for the merge, so it is only an uncaught
+  exception of the thread. They raise it directly when the merge cannot
+  start. Its message starts with the path of the file (@balat)
+
+## Changed
+
+- Breaking: `Platform.IO` requires a `path` function, for the messages of
+  `Corrupted` (@balat)
+- Breaking: `Private.Io.Extend.iter` takes the size of the elements, and its
+  callback no longer returns it (@balat)
+
+## Fixed
+
+- A corrupted file raises `Corrupted`, instead of failing an assertion or
+  being merged with the bytes that could not be read. A read-only `sync`
+  that fails leaves the instance usable: the next `sync` loads the files
+  again. `v` closes its files and releases its lock when it fails, and
+  `close` also closes the `log_async` file (@balat)
+
 # 1.7.0 (2026-11-13)
 
 ## Added

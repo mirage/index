@@ -87,13 +87,17 @@ module IO : Index.Platform.IO = struct
   let read t ~off ~len buf =
     let off = t.header ++ off in
     let end_of_value = off ++ Int63.of_int len in
-    if not t.readonly then
-      assert (
-        let total_length = t.flushed ++ Int63.of_int (Buffer.length t.buf) in
-        (* NOTE: we don't require that [end_of_value <= total_length] in order
-           to support short reads on read-write handles (see comment about this
-           case below). *)
-        off <= total_length);
+    (if not t.readonly then
+       let total_length = t.flushed ++ Int63.of_int (Buffer.length t.buf) in
+       (* NOTE: we don't require that [end_of_value <= total_length] in order
+          to support short reads on read-write handles (see comment about this
+          case below). *)
+       if off > total_length then
+         raise
+           (Index.Corrupted
+              (Fmt.str "%s: read at offset %a, after the end of the data (%a)"
+                 t.file Int63.pp (off -- t.header) Int63.pp
+                 (total_length -- t.header))));
 
     if t.readonly || end_of_value <= t.flushed then
       (* Value is entirely on disk *)
@@ -105,7 +109,11 @@ module IO : Index.Platform.IO = struct
       let read_from_disk =
         if requested_from_disk > 0 then (
           let read = Raw.unsafe_read t.raw ~off ~len:requested_from_disk buf in
-          assert (read = requested_from_disk);
+          if read <> requested_from_disk then
+            raise
+              (Index.Corrupted
+                 (Fmt.str "%s: read %d bytes at offset %a instead of %d" t.file
+                    read Int63.pp (off -- t.header) requested_from_disk));
           read)
         else 0
       in
@@ -296,6 +304,7 @@ module IO : Index.Platform.IO = struct
   let exists = Sys.file_exists
   let size { raw; _ } = (Raw.fstat raw).st_size
   let size_header t = t.header |> Int63.to_int
+  let path t = t.file
 
   module Lock = struct
     type t = { path : string; fd : Unix.file_descr }

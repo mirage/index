@@ -1177,4 +1177,5 @@ let () =
       ("concurrent find", Concurrent_find.tests);
       ("concurrent sync", Concurrent_sync.tests);
       ("raw header", Raw_header.tests);
+      ("corrupted files", Corrupted.tests);
     ]

@@ -14,14 +14,14 @@ module Make (K : Data.Key) (V : Data.Value) (Platform : Platform_args) = struct
     let page_size = Int63.of_int (Entry.encoded_size * 1000)
 
     let iter ?min ?max f =
-      iter ?min ?max ~page_size (fun ~off ~buf ~buf_off ->
+      iter ?min ?max ~page_size ~elt_size:Entry.encoded_size
+        (fun ~off ~buf ~buf_off ->
           let entry = Entry.decode buf buf_off in
-          f off entry;
-          Entry.encoded_size)
+          f off entry)
 
     let read_entry io off =
       let buf = Bytes.create Entry.encoded_size in
-      let (_ : int) = IO.read io ~off ~len:Entry.encoded_size buf in
+      read_exactly io ~off ~len:Entry.encoded_size buf;
       Entry.decode (Bytes.unsafe_to_string buf) 0
   end
 
@@ -111,7 +111,9 @@ module Make (K : Data.Key) (V : Data.Value) (Platform : Platform_args) = struct
       List.init window_size (fun i ->
           let index = i - context in
           Int63.(add central_offset (mul (of_int index) encoded_sizeL)))
-      |> List.filter (fun off -> Int63.compare off Int63.zero >= 0)
+      |> List.filter (fun off ->
+             Int63.compare off Int63.zero >= 0
+             && Int63.compare (Int63.add off encoded_sizeL) (IO.offset io) <= 0)
       |> List.map (fun off ->
              let entry = IO.read_entry io off in
              let highlight =

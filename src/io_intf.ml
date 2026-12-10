@@ -1,5 +1,7 @@
 open! Import
 
+exception Corrupted of string
+
 module type S = sig
   type t
 
@@ -30,6 +32,9 @@ module type S = sig
 
   val size_header : t -> int
   (** [size_header t] is [t]'s header size. *)
+
+  val path : t -> string
+  (** [path t] is the path of the file of [t]. *)
 
   module Lock : sig
     type t
@@ -63,15 +68,36 @@ end
 module type Io = sig
   module type S = S
 
+  exception Corrupted of string
+  (** [Corrupted msg] is raised when the contents of a file do not match its
+      header, for instance when the file is shorter than its header says. [msg]
+      starts with the name of the file. *)
+
   module Extend (S : S) : sig
     include S with type t = S.t
 
+    val read_exactly : t -> off:int63 -> len:int -> bytes -> unit
+    (** [read_exactly t ~off ~len buf] reads [len] bytes at [off] into [buf].
+
+        @raise Corrupted if the file holds fewer than [len] bytes at [off]. *)
+
     val iter :
       page_size:int63 ->
+      elt_size:int ->
       ?min:int63 ->
       ?max:int63 ->
-      (off:int63 -> buf:string -> buf_off:int -> int) ->
+      (off:int63 -> buf:string -> buf_off:int -> unit) ->
       t ->
       unit
+    (** [iter ~page_size ~elt_size ?min ?max f t] calls [f] on each element of
+        [elt_size] bytes between the offsets [min] and [max] of [t], reading
+        [page_size] bytes at a time. [page_size] must be a multiple of
+        [elt_size]. [f ~off ~buf ~buf_off] reads the element at [buf_off] in
+        [buf], which is at [off] in [t].
+
+        @raise Corrupted
+          if [t] is too short, or if the range ends with a partial element.
+        @raise Invalid_argument
+          if [elt_size] is not positive, or does not divide [page_size]. *)
   end
 end

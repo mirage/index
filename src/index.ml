@@ -39,6 +39,8 @@ exception RW_not_allowed
 exception Closed
 (** Raised whenever a closed instance is used. *)
 
+exception Corrupted = Io.Corrupted
+
 module Make_private
     (K : Key)
     (V : Value)
@@ -122,10 +124,10 @@ struct
 
     let iter ?min ?max f =
       let page_size = Int63.(mul Entry.encoded_sizeL (of_int 1_000)) in
-      iter ~page_size ?min ?max (fun ~off ~buf ~buf_off ->
+      iter ~page_size ~elt_size:Entry.encoded_size ?min ?max
+        (fun ~off ~buf ~buf_off ->
           let entry = Entry.decode buf buf_off in
-          f off entry;
-          Entry.encoded_size)
+          f off entry)
   end
 
   type throttle = [ `Overcommit_memory | `Block_writes ]
@@ -199,6 +201,39 @@ struct
   let check_open t =
     match !t with Some instance -> instance | None -> raise Closed
 
+  (** [on_error ~cleanup f] is [f ()]. If [f ()] raises an exception, [on_error]
+      calls [cleanup ()], then raises the exception again. An exception of
+      [cleanup ()] is logged, so that it does not hide the first one. *)
+  let on_error ~cleanup f =
+    match f () with
+    | x -> x
+    | exception e ->
+        let bt = Printexc.get_raw_backtrace () in
+        (try cleanup ()
+         with cleanup_exn ->
+           Log.err (fun l ->
+               l "Cleanup after the error %s failed: %s" (Printexc.to_string e)
+                 (Printexc.to_string cleanup_exn)));
+        Printexc.raise_with_backtrace e bt
+
+  (** [check_aligned io] raises [Corrupted] if the data of [io] is not made of
+      whole entries. *)
+  let check_aligned io =
+    let offset = IO.offset io in
+    if not Int63.(equal (rem offset Entry.encoded_sizeL) zero) then
+      raise
+        (Corrupted
+           (Fmt.str
+              "%s: the header announces %a bytes of data, which is not a \
+               multiple of the size of the entries (%d bytes)"
+              (IO.path io) Int63.pp offset Entry.encoded_size))
+
+  (** [close_files t] closes the files of [t]. *)
+  let close_files t =
+    Option.iter Log_file.close t.log;
+    Option.iter Log_file.close t.log_async;
+    Option.iter (fun (i : index) -> IO.close i.io) t.index
+
   (** {1 Clear} *)
 
   let clear' ~hook t =
@@ -217,12 +252,13 @@ struct
         Option.iter
           (fun l -> Log_file.clear ~generation:t.generation ~reopen:false l)
           t.log_async;
+        (* The files are closed: [close] must not close them again. *)
+        t.log_async <- None;
         Option.iter
           (fun (i : index) ->
             IO.clear ~generation:t.generation ~reopen:false i.io)
           t.index;
-        t.index <- None;
-        t.log_async <- None)
+        t.index <- None)
 
   let clear = clear' ~hook:(fun _ -> ())
 
@@ -290,13 +326,32 @@ struct
     match IO.v_readonly path with
     | Error `No_file_on_disk -> None
     | Ok io ->
-        let log = Log_file.create ?on_key io in
+        let log =
+          on_error
+            ~cleanup:(fun () -> IO.close io)
+            (fun () -> Log_file.create ?on_key io)
+        in
         Log.debug (fun l ->
             l "[%s] loaded %d entries from %s" (Filename.basename t.root)
               (Log_file.cardinal log) (Filename.basename path));
         Some log
 
-  (** Syncs the [log_async] of the instance by checking on-disk changes. *)
+  (** [drop_log_async t] closes and forgets the [log_async] of [t], and clears
+      the LRU, which may hold some of its bindings. The next sync loads the
+      [log_async] again. *)
+  let drop_log_async t =
+    Option.iter Log_file.close t.log_async;
+    t.log_async <- None;
+    Lru.clear t.lru
+
+  (** [drop_log t] is like {!drop_log_async}, for the [log] of [t]. *)
+  let drop_log t =
+    Option.iter Log_file.close t.log;
+    t.log <- None;
+    Lru.clear t.lru
+
+  (** Syncs the [log_async] of the instance by checking on-disk changes. If this
+      fails, the [log_async] is dropped: the next sync loads it again. *)
   let sync_log_async ~hook t =
     match t.log_async with
     | None ->
@@ -308,7 +363,11 @@ struct
     | Some log ->
         let old_generation = t.generation in
         let old_offset = IO.offset (Log_file.io log) in
-        let h = IO.Header.get (Log_file.io log) in
+        let h =
+          on_error
+            ~cleanup:(fun () -> drop_log_async t)
+            (fun () -> IO.Header.get (Log_file.io log))
+        in
         if
           (* the generation has changed *)
           h.generation > Int63.succ old_generation
@@ -317,6 +376,7 @@ struct
         then (
           (* close the file .*)
           Log_file.close log;
+          t.log_async <- None;
           (* check that file is on disk, reopen and reload everything. *)
           hook `Reload_log_async;
           (* Only the keys of the new [log_async] must leave the LRU: the
@@ -327,7 +387,11 @@ struct
               (Layout.log_async ~root:t.root)
           (* else if the disk offset is greater, reload the newest data. *))
         else if old_offset < h.offset then
-          Log_file.sync_entries ~on_key:(Lru.remove t.lru) ~min:old_offset log
+          on_error
+            ~cleanup:(fun () -> drop_log_async t)
+            (fun () ->
+              Log_file.sync_entries ~on_key:(Lru.remove t.lru) ~min:old_offset
+                log)
           (* else if the offset is lesser, that means the [log_async] was
              cleared, and the generation should have changed. *)
         else if old_offset > h.offset then (
@@ -342,21 +406,39 @@ struct
                 Int63.pp old_offset Int63.pp h.offset Int63.pp old_generation
                 Int63.pp h.generation);
           Lru.clear t.lru;
-          Log_file.reload log)
+          on_error
+            ~cleanup:(fun () -> drop_log_async t)
+            (fun () -> Log_file.reload log))
+
+  (** [open_index io] is the index of the data file [io], or [None] if it is
+      empty, in which case [io] is closed. If the file is corrupted, [io] is
+      closed and [Corrupted] is raised. *)
+  let open_index io =
+    let fan_out =
+      on_error
+        ~cleanup:(fun () -> IO.close io)
+        (fun () ->
+          check_aligned io;
+          if IO.offset io = Int63.zero then None
+          else Some (Fan.import ~hash_size:K.hash_size (IO.get_fanout io)))
+    in
+    match fan_out with
+    | None ->
+        (* We maintain that [index] is [None] if the file is empty. *)
+        IO.close io;
+        None
+    | Some fan_out -> Some { fan_out; io }
 
   (** Syncs the [index] of the instance by checking on-disk changes. *)
   let sync_index t =
     (* Close the file handler to be able to reload it, as the file may have
        changed after a merge. *)
     Option.iter (fun (i : index) -> IO.close i.io) t.index;
+    t.index <- None;
     let index_path = Layout.data ~root:t.root in
     match IO.v_readonly index_path with
-    | Error `No_file_on_disk -> t.index <- None
-    | Ok io ->
-        let fan_out = Fan.import ~hash_size:K.hash_size (IO.get_fanout io) in
-        (* We maintain that [index] is [None] if the file is empty. *)
-        if IO.offset io = Int63.zero then t.index <- None
-        else t.index <- Some { fan_out; io }
+    | Error `No_file_on_disk -> ()
+    | Ok io -> t.index <- open_index io
 
   (** Syncs an instance entirely, by checking on-disk changes for [log], [sync],
       and [log_async].
@@ -366,7 +448,10 @@ struct
       outdated value back in the LRU. This also serializes the syncs.
 
       New bindings only remove their keys from the LRU. A new generation of
-      [log] clears it, as a merge or a clear may have changed any binding. *)
+      [log] clears it, as a merge or a clear may have changed any binding.
+
+      If a file cannot be loaded, for instance because it is corrupted, the
+      instance drops it, and the next sync loads it again. *)
   let sync_instance ?(hook = fun _ -> ()) t =
     Semaphore.with_acquire "sync" t.rename_lock @@ fun () ->
     Log.debug (fun l ->
@@ -375,7 +460,11 @@ struct
     (* the first sync needs to load the log file. *)
     let () =
       match t.log with
-      | None -> t.log <- try_load_log t (Layout.log ~root:t.root)
+      | None ->
+          (* After a failed sync, the LRU may hold values that the bindings of
+             the log replace. *)
+          t.log <-
+            try_load_log ~on_key:(Lru.remove t.lru) t (Layout.log ~root:t.root)
       | Some _ -> ()
     in
     (* There is a race between sync and merge:
@@ -397,7 +486,11 @@ struct
         (* This one is the cached offset, from the previous sync. *)
         let log_offset = IO.offset (Log_file.io log) in
         hook `Before_offset_read;
-        let h = IO.Header.get (Log_file.io log) in
+        let h =
+          on_error
+            ~cleanup:(fun () -> drop_log t)
+            (fun () -> IO.Header.get (Log_file.io log))
+        in
         hook `After_offset_read;
         if t.generation <> h.generation then (
           (* If the generation has changed, then we need to reload both the
@@ -407,19 +500,27 @@ struct
                 (Filename.basename t.root) Int63.pp t.generation Int63.pp
                 h.generation);
           hook `Reload_log;
-          t.generation <- h.generation;
-          Log_file.close log;
-          Lru.clear t.lru;
+          drop_log t;
           t.log <- try_load_log t (Layout.log ~root:t.root);
-          (* The log file is never removed (even by clear). *)
-          assert (t.log <> None);
-          sync_index t)
+          (* The log file is never removed, even by [clear]. *)
+          if t.log = None then
+            raise
+              (Corrupted
+                 (Fmt.str "%s: the log has no header" (Layout.log ~root:t.root)));
+          sync_index t;
+          (* The generation changes last: if a step above fails, the next sync
+             reloads both files again. *)
+          t.generation <- h.generation)
         else if log_offset < h.offset then (
           (* else if the disk offset is greater, we read the newest bindings. *)
           Log.debug (fun l ->
               l "[%s] new entries detected, reading log from disk"
                 (Filename.basename t.root));
-          Log_file.sync_entries ~on_key:(Lru.remove t.lru) ~min:log_offset log)
+          on_error
+            ~cleanup:(fun () -> drop_log t)
+            (fun () ->
+              Log_file.sync_entries ~on_key:(Lru.remove t.lru) ~min:log_offset
+                log))
         else
           (* Here the disk offset should be equal to the known one. A smaller
              offset should not be possible, because that would mean a [clear] or
@@ -549,6 +650,10 @@ struct
     let writer_lock =
       if not readonly then Some (IO.Lock.lock (Layout.lock ~root)) else None
     in
+    (* If the files cannot be opened, for instance because one of them is
+       corrupted, release what was opened before raising the error. *)
+    on_error ~cleanup:(fun () -> Option.iter IO.Lock.unlock writer_lock)
+    @@ fun () ->
     let config =
       {
         log_size = log_size * Entry.encoded_size;
@@ -572,8 +677,12 @@ struct
         Log.debug (fun l ->
             l "[%s] log file detected. Loading %d entries"
               (Filename.basename root) entries);
-        Some (Log_file.create io)
+        Some
+          (on_error
+             ~cleanup:(fun () -> IO.close io)
+             (fun () -> Log_file.create io))
     in
+    on_error ~cleanup:(fun () -> Option.iter Log_file.close log) @@ fun () ->
     let generation =
       match log with
       | None -> Int63.zero
@@ -589,19 +698,22 @@ struct
           IO.v ~flush_callback ~fresh ~generation ~fan_size:Int63.zero
             log_async_path
         in
-        (* in fresh mode, we need to wipe the existing [log_async] file. *)
-        if fresh then IO.clear ~generation ~reopen:false io
-        else
-          (* If we are not in fresh mode, we move the contents
-             of log_async to log. *)
-          transfer_log_async_to_log ~root ~generation ~log ~log_async:io
+        on_error
+          ~cleanup:(fun () -> IO.close io)
+          (fun () ->
+            (* in fresh mode, we need to wipe the existing [log_async] file. *)
+            if fresh then IO.clear ~generation ~reopen:false io
+            else
+              (* If we are not in fresh mode, we move the contents
+                 of log_async to log. *)
+              transfer_log_async_to_log ~root ~generation ~log ~log_async:io)
     in
     (* load the [data] file *)
     let index =
       if readonly then None
       else
         let index_path = Layout.data ~root in
-        if IO.exists index_path then
+        if IO.exists index_path then (
           let io =
             (* NOTE: No [flush_callback] on the Index IO as we maintain the
                invariant that any bindings it contains were previously persisted
@@ -609,16 +721,11 @@ struct
             IO.v ?flush_callback:None ~fresh ~generation ~fan_size:Int63.zero
               index_path
           in
-          let entries = Int63.div (IO.offset io) Entry.encoded_sizeL in
-          if entries = Int63.zero then None
-          else (
-            Log.debug (fun l ->
-                l "[%s] index file detected. Loading %a entries"
-                  (Filename.basename root) Int63.pp entries);
-            let fan_out =
-              Fan.import ~hash_size:K.hash_size (IO.get_fanout io)
-            in
-            Some { fan_out; io })
+          Log.debug (fun l ->
+              l "[%s] index file detected. Loading %a entries"
+                (Filename.basename root) Int63.pp
+                (Int63.div (IO.offset io) Entry.encoded_sizeL));
+          open_index io)
         else (
           Log.debug (fun l ->
               l "[%s] no index file detected." (Filename.basename root));
@@ -652,7 +759,10 @@ struct
         v_no_cache ~flush_callback ~fresh ~readonly ~log_size ~lru_size
           ~throttle root
       in
-      if readonly then sync_instance instance;
+      if readonly then
+        on_error
+          ~cleanup:(fun () -> close_files instance)
+          (fun () -> sync_instance instance);
       Cache.add cache (root, readonly) instance;
       ref (Some instance)
     in
@@ -677,7 +787,11 @@ struct
             Log.debug (fun l ->
                 l "[%s] found in cache" (Filename.basename root));
             t.open_instances <- t.open_instances + 1;
-            if readonly then sync_instance t;
+            (* [t] has other handles, which close its files. *)
+            if readonly then
+              on_error
+                ~cleanup:(fun () -> t.open_instances <- t.open_instances - 1)
+                (fun () -> sync_instance t);
             let t = ref (Some t) in
             if fresh then clear t;
             t)
@@ -719,8 +833,13 @@ struct
        refilling the page buffer when empty. *)
     let len = 10_000 * Entry.encoded_size in
     let buf = Bytes.create len in
-    let refill off = ignore (IO.read index_io ~off ~len buf) in
     let index_end = IO.offset index_io in
+    let refill off =
+      let len =
+        Int63.to_int_exn (min (Int63.of_int len) (Int63.sub index_end off))
+      in
+      IO.read_exactly index_io ~off ~len buf
+    in
     refill Int63.zero;
     let filter =
       Option.fold
@@ -831,6 +950,9 @@ struct
         merge_path
     in
     let merge_result : [ `Index_io of IO.t | `Aborted ] =
+      (* If the merge fails, for instance because the data file is corrupted,
+         close the merge file. *)
+      on_error ~cleanup:(fun () -> IO.close merge) @@ fun () ->
       match t.index with
       | None -> (
           match check_pending_cancel t with
@@ -840,7 +962,10 @@ struct
                 IO.v ~fresh:true ~generation ~fan_size:Int63.zero
                   (Layout.data ~root:t.root)
               in
-              append_remaining_log fan_out sorted_log_bindings merge;
+              on_error
+                ~cleanup:(fun () -> IO.close io)
+                (fun () ->
+                  append_remaining_log fan_out sorted_log_bindings merge);
               `Index_io io)
       | Some index -> (
           match
@@ -864,7 +989,11 @@ struct
           Semaphore.with_acquire "merge-rename" t.rename_lock (fun () ->
               let rename_lock_duration = Clock.count before_rename_lock in
               IO.rename ~src:merge ~dst:index.io;
-              t.index <- Some index;
+              (* We maintain that [index] is [None] if the file is empty. *)
+              if Int63.equal (IO.offset index.io) Int63.zero then (
+                IO.close index.io;
+                t.index <- None)
+              else t.index <- Some index;
               t.generation <- generation;
               (* The filter may have removed some of the bindings that exist in
                  the LRU. We over-approximate by clearing the entire thing. *)
@@ -915,20 +1044,26 @@ struct
           pp_forced ());
     Stats.incr_nb_merge ();
 
-    (* Cleanup previous crashes of the merge thread. *)
-    Option.iter
-      (fun l ->
-        transfer_log_async_to_log ~root:t.root ~generation:t.generation
-          ~log:t.log ~log_async:(Log_file.io l))
-      t.log_async;
-    reset_log_async t;
+    (* If the steps before the merge fail, no merge runs: release its lock. *)
+    on_error
+      ~cleanup:(fun () -> Semaphore.release t.merge_lock)
+      (fun () ->
+        (* Cleanup previous crashes of the merge thread. *)
+        Option.iter
+          (fun l ->
+            transfer_log_async_to_log ~root:t.root ~generation:t.generation
+              ~log:t.log ~log_async:(Log_file.io l);
+            (* The transfer closed the file. *)
+            t.log_async <- None)
+          t.log_async;
+        reset_log_async t;
 
-    (* NOTE: We flush [log] {i after} enabling [log_async] to ensure that no
-       unflushed bindings make it into [log] before being merged into the index.
-       This satisfies the invariant that all bindings are {i first} persisted in
-       a log, so that the [index] IO doesn't need to trigger the
-       [flush_callback]. *)
-    flush_instance ~no_async:() ~with_fsync:true t;
+        (* NOTE: We flush [log] {i after} enabling [log_async] to ensure that
+           no unflushed bindings make it into [log] before being merged into
+           the index. This satisfies the invariant that all bindings are
+           {i first} persisted in a log, so that the [index] IO doesn't need
+           to trigger the [flush_callback]. *)
+        flush_instance ~no_async:() ~with_fsync:true t);
     let go () =
       let merge_result, rename_lock_wait =
         Fun.protect
@@ -1102,8 +1237,7 @@ struct
                   l "[%s] last open instance: closing the file descriptor"
                     (Filename.basename t.root));
               if not t.config.readonly then flush_instance ~with_fsync:true t;
-              Option.iter Log_file.close t.log;
-              Option.iter (fun (i : index) -> IO.close i.io) t.index;
+              close_files t;
               Option.iter (fun lock -> IO.Lock.unlock lock) t.writer_lock))
 
   let close = close' ~hook:(fun _ -> ())

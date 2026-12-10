@@ -293,6 +293,29 @@ module type Index = sig
   (** The exception raised when any operation is attempted on a closed index,
       except for [close], which is idempotent. *)
 
+  exception Corrupted of string
+  (** The exception raised when the files of an index are not consistent, for
+      instance when a file is shorter than its header says, or ends with a
+      partial entry. The string starts with the path of the file, and describes
+      the problem.
+
+      Any function that reads the files can raise it: [v], [sync], [find],
+      [mem], [iter] and [filter].
+
+      A merge runs in its own thread. When it finds a corrupted file, it stops
+      and raises [Corrupted] in this thread. [Private.try_merge_aux] and
+      [Private.replace'] return the merge, and [Private.await] returns the error
+      as [`Async_exn]. [replace], [merge] and [try_merge] do not return the
+      merge: the error is only an uncaught exception of its thread. The bindings
+      added since the start of the merge stay in the [log_async] file, where
+      [find] still sees them, and the next merge first moves them back to the
+      log. This happens before the merge thread starts: [replace], [merge],
+      [try_merge], [Private.replace'] and [Private.try_merge_aux] raise
+      [Corrupted] directly if it fails.
+
+      A read-only instance whose [sync] fails may miss some bindings, or return
+      outdated values, until a later [sync] succeeds and loads the files again. *)
+
   module Make (K : Key.S) (V : Value.S) (_ : Platform.S) (C : Cache.S) :
     S with type key = K.t and type value = V.t
 

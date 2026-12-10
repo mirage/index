@@ -49,6 +49,8 @@ module Make (IO : Io.S) (Elt : ELT) :
     let encoded_sizeL = Int63.of_int encoded_size
   end
 
+  module IO = Io.Extend (IO)
+
   type io = IO.t
   type elt = Elt.t
   type prefetch_buffer = bytes
@@ -74,8 +76,7 @@ module Make (IO : Io.S) (Elt : ELT) :
 
   let get_entry_from_io io off =
     let buf = Bytes.create Elt.encoded_size in
-    let n = IO.read io ~off ~len:Elt.encoded_size buf in
-    assert (n = Elt.encoded_size);
+    IO.read_exactly io ~off ~len:Elt.encoded_size buf;
     Elt.decode (Bytes.unsafe_to_string buf) 0
 
   let get_entry_from_buffer t window off =
@@ -101,8 +102,7 @@ module Make (IO : Io.S) (Elt : ELT) :
     let range = Elt.encoded_size * (1 + Int63.(to_int_exn (high - low))) in
     let low_off = Int63.mul low Elt.encoded_sizeL in
     let high_off = Int63.mul high Elt.encoded_sizeL in
-    let n = IO.read t.io ~off:low_off ~len:range t.prefetch_buffer in
-    assert (n = range);
+    IO.read_exactly t.io ~off:low_off ~len:range t.prefetch_buffer;
     t.window <- Some { low_off; high_off }
 
   let pre_fetch t ~low ~high =
