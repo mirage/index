@@ -47,7 +47,23 @@ val exported_size : 'a t -> int
 val export : [ `Read ] t -> string
 (** [export t] is a string encoded form of [t]. *)
 
-val import : hash_size:int -> string -> [ `Read ] t
-(** [import ~hash_size buf] decodes [buf] such that
-    [import ~hash_size (export t) = t] if [t] was initially created with
-    ~hash_size. *)
+val import :
+  hash_size:int ->
+  entry_size:int ->
+  data_size:int63 ->
+  size:int63 ->
+  (unit -> string) ->
+  ([ `Read ] t, string) result
+(** [import ~hash_size ~entry_size ~data_size ~size read] is the fan-out of a
+    data file of [data_size] bytes, with entries of [entry_size] bytes. The
+    fan-out has [size] bytes, and [read ()] reads it. If [t] was created with
+    [~hash_size] and [~entry_size] for this data file, and if [data_size] is
+    positive,
+    [import ~hash_size ~entry_size ~data_size ~size:(Int63.of_int (exported_size t)) (fun () -> export t)]
+    is [Ok t].
+
+    [size] must be 8 times a power of 2, and [read] is called only if it is. Up
+    to version 1.7.0, {!v} could make more than [2^hash_size] fans: such a
+    fan-out is not read, and a single fan covers all the entries. Otherwise, the
+    values of the fan-out must be non-negative, non-decreasing and lower than
+    [data_size]. In the other cases, the result is [Error msg]. *)

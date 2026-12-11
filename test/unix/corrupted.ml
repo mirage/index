@@ -552,6 +552,154 @@ let ro_sync_truncated_header () =
   let root, bindings = make_index ~merge:false 100 in
   check ~file:Layout.log ~bindings:[] ~lost:bindings root
 
+(* [set_fanout path fans] writes [fans] as the fan-out of the data file
+   [path], whose fan has the same size. *)
+let set_fanout path fans =
+  let buf = Bytes.create (8 * List.length fans) in
+  List.iteri (fun i fan -> Int63.encode buf ~off:(8 * i) fan) fans;
+  with_raw path (fun raw -> Raw.Fan.set raw (Bytes.to_string buf))
+
+(** Opening an index whose data file has an invalid fan-out raises [Corrupted]. *)
+let invalid_fanout () =
+  let root, bindings = make_index ~merge:true 300 in
+  let path = Layout.data ~root in
+  Alcotest.(check int)
+    "300 entries make a fan-out of 4 values" 32
+    (Int63.to_int (with_raw path Raw.Fan.get_size));
+  let data_size = with_raw path Raw.Offset.get in
+  let check name fans =
+    set_fanout path fans;
+    let open_and_find ~readonly () =
+      let t = open_index ~readonly root in
+      check_bindings t bindings;
+      t
+    in
+    check_corrupted ~root (name ^ ", read-write")
+      (open_and_find ~readonly:false);
+    check_corrupted ~root (name ^ ", read-only") (open_and_find ~readonly:true)
+  in
+  let i = Int63.of_int in
+  check "after the end" [ i 0; i 0; i 0; data_size ];
+  check "max_int" [ i 0; i 0; i 0; Int63.max_int ];
+  check "decreasing" [ i 0; i 400; i 0; i 400 ];
+  check "negative" [ Int63.minus_one; i 0; i 0; i 0 ]
+
+(** Opening an index whose fan-out does not have 8 * 2^k bytes raises
+    [Corrupted]. *)
+let fanout_size () =
+  List.iter
+    (fun size ->
+      let root, _ = make_index ~merge:true 100 in
+      let path = Layout.data ~root in
+      (* The fan has 8 bytes. The offset of the data is lowered by one entry,
+         so that the data fits in the file, after a fan of [size] bytes. *)
+      with_raw path (fun raw ->
+          Raw.Fan.set_size raw (Int63.of_int size);
+          Raw.Offset.set raw
+            (Int63.sub (Raw.Offset.get raw) (Int63.of_int entry_size)));
+      let check name readonly =
+        check_corrupted ~root (Fmt.str "%d bytes, %s" size name) (fun () ->
+            open_index ~readonly root)
+      in
+      check "read-write" false;
+      check "read-only" true)
+    [ 0; 12; 24 ]
+
+(** The fan-out of an index with a small [hash_size] and many entries is valid. *)
+let small_hash_size () =
+  let module Fan = I.Private.Fan in
+  let fan = Fan.v ~hash_size:2 ~entry_size 1_000_000 in
+  Alcotest.(check int) "number of fans" 4 (Fan.nb_fans fan);
+  let fan = Fan.finalize fan in
+  match
+    Fan.import ~hash_size:2 ~entry_size ~data_size:Int63.one
+      ~size:(Int63.of_int (Fan.exported_size fan))
+      (fun () -> Fan.export fan)
+  with
+  | Ok fan' -> Alcotest.(check bool) "imported" true (Fan.equal fan fan')
+  | Error msg -> Alcotest.fail msg
+
+(** [Fan.import] accepts the fan-outs of 8 * 2^k bytes, and reads them only if
+    their size is valid. A fan-out of more than [2^hash_size] fans, which older
+    versions could write, is not read: a single fan covers all the entries. *)
+let import_fanout_size () =
+  let module Fan = I.Private.Fan in
+  let data_size = Int63.of_int (10 * entry_size) in
+  let import ~read len =
+    let name = Fmt.str "%a bytes" Int63.pp len in
+    let read () =
+      if read then String.make (Int63.to_int len) '\000'
+      else Alcotest.failf "%s: the fan-out was read" name
+    in
+    (name, Fan.import ~hash_size:4 ~entry_size ~data_size ~size:len read)
+  in
+  let check ~read len expected =
+    let name, result = import ~read len in
+    Alcotest.(check bool) name expected (Result.is_ok result)
+  in
+  let i = Int63.of_int in
+  List.iter (fun len -> check ~read:true (i len) true) [ 8; 16; 128 ];
+  List.iter
+    (fun len -> check ~read:false len false)
+    [ i 0; i 4; i 12; i 24; i (-8); Int63.max_int; Int63.min_int ];
+  List.iter
+    (fun len ->
+      match import ~read:false len with
+      | name, Ok fan ->
+          Alcotest.(check int) (name ^ ": number of fans") 1 (Fan.nb_fans fan);
+          let low, high = Fan.search fan 7 in
+          Alcotest.(check int) (name ^ ": low") 0 (Int63.to_int low);
+          Alcotest.(check int)
+            (name ^ ": high") (9 * entry_size) (Int63.to_int high)
+      | name, Error msg -> Alcotest.failf "%s: %s" name msg)
+    [ i 256; Int63.shift_left (i 8) 30 ]
+
+(** Opening a data file whose header announces a fan-out of an invalid size
+    raises [Corrupted] without reading the fan-out. *)
+let fanout_size_before_read () =
+  let root, _ = make_index ~merge:true 100 in
+  let path = Layout.data ~root in
+  (* The data keeps its offset, after a fan of [fan_size] bytes. *)
+  let fan_size = (4 lsl 20) + 8 in
+  let offset =
+    with_raw path (fun raw ->
+        Raw.Fan.set_size raw (Int63.of_int fan_size);
+        Int63.to_int (Raw.Offset.get raw))
+  in
+  Unix.truncate path (32 + fan_size + offset);
+  let before = Gc.allocated_bytes () in
+  check_corrupted ~root "read-only" (fun () -> open_index ~readonly:true root);
+  let allocated = Gc.allocated_bytes () -. before in
+  if allocated > float_of_int fan_size then
+    Alcotest.failf "the fan-out was read (%.0f bytes allocated)" allocated
+
+module Entry = struct
+  type t = string
+
+  let encoded_size = entry_size
+  let decode s off = String.sub s off encoded_size
+end
+
+module IOArray = I.Private.Io_array.Make (IO) (Entry)
+
+(** A pre-fetch of entries outside the data raises [Corrupted]. *)
+let prefetch_outside () =
+  let path = Context.fresh_name "io" // "file" in
+  let io = IO.v ~fresh:true ~generation:Int63.zero ~fan_size:Int63.zero path in
+  Fun.protect ~finally:(fun () -> IO.close io) @@ fun () ->
+  IO.append io (String.make (10 * entry_size) 'x');
+  let arr = IOArray.v (IOArray.prefetch_buffer ()) io in
+  List.iter
+    (fun (low, high) ->
+      check_raises_corrupted ~path "pre_fetch" (fun () ->
+          IOArray.pre_fetch arr ~low:(Int63.of_int low) ~high))
+    [
+      (-1, Int63.zero);
+      (0, Int63.of_int 10);
+      (9, Int63.of_int 10);
+      (10, Int63.of_int 10);
+    ]
+
 let tests =
   [
     ("printer", `Quick, printer);
@@ -577,4 +725,10 @@ let tests =
     ("read-only sync and version", `Quick, ro_sync_bad_version);
     ("header after a truncation", `Quick, header_after_truncation);
     ("read-only sync and truncated header", `Quick, ro_sync_truncated_header);
+    ("invalid fan-out", `Quick, invalid_fanout);
+    ("size of the fan-out", `Quick, fanout_size);
+    ("small hash size", `Quick, small_hash_size);
+    ("size of the fan-out at import", `Quick, import_fanout_size);
+    ("size of the fan-out before its read", `Quick, fanout_size_before_read);
+    ("pre-fetch outside the data", `Quick, prefetch_outside);
   ]

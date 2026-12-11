@@ -420,7 +420,14 @@ struct
         (fun () ->
           check_aligned io;
           if IO.offset io = Int63.zero then None
-          else Some (Fan.import ~hash_size:K.hash_size (IO.get_fanout io)))
+          else
+            match
+              Fan.import ~hash_size:K.hash_size ~entry_size:Entry.encoded_size
+                ~data_size:(IO.offset io) ~size:(IO.get_fanout_size io)
+                (fun () -> IO.get_fanout io)
+            with
+            | Ok fan_out -> Some fan_out
+            | Error msg -> raise (Corrupted (Fmt.str "%s: %s" (IO.path io) msg)))
     in
     match fan_out with
     | None ->

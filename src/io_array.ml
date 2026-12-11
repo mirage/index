@@ -98,46 +98,60 @@ module Make (IO : Io.S) (Elt : ELT) :
 
   let length t = Int63.div (IO.offset t.io) Elt.encoded_sizeL
 
-  let set_buffer t ~low ~high =
-    let range = Elt.encoded_size * (1 + Int63.(to_int_exn (high - low))) in
+  let set_buffer t ~low ~high ~range =
     let low_off = Int63.mul low Elt.encoded_sizeL in
     let high_off = Int63.mul high Elt.encoded_sizeL in
     IO.read_exactly t.io ~off:low_off ~len:range t.prefetch_buffer;
     t.window <- Some { low_off; high_off }
 
   let pre_fetch t ~low ~high =
-    let range = Elt.encoded_size * (1 + Int63.(to_int_exn (high - low))) in
     if Int63.compare low high > 0 then
       Log.warn (fun m ->
           m "Requested pre-fetch region is empty: [%a, %a]" Int63.pp low
             Int63.pp high)
-    else if range > max_buffer_size then
-      Log.warn (fun m ->
-          m "Requested pre-fetch [%a, %a] is larger than %d" Int63.pp low
-            Int63.pp high max_buffer_size)
+    else if
+      Int63.compare low Int63.zero < 0 || Int63.compare high (length t) >= 0
+    then
+      raise
+        (Io.Corrupted
+           (Fmt.str
+              "%s: the entries %a to %a are not in the file, which holds %a \
+               entries"
+              (IO.path t.io) Int63.pp low Int63.pp high Int63.pp (length t)))
     else
-      match t.window with
-      | Some b ->
-          let low_buf, high_buf =
-            Int63.
-              (div b.low_off Elt.encoded_sizeL, div b.high_off Elt.encoded_sizeL)
-          in
-          if low >= low_buf && high <= high_buf then
+      (* [high < length t] *)
+      let range = Int63.(mul (succ (sub high low)) Elt.encoded_sizeL) in
+      if Int63.compare range (Int63.of_int max_buffer_size) > 0 then
+        Log.warn (fun m ->
+            m "Requested pre-fetch [%a, %a] is larger than %d" Int63.pp low
+              Int63.pp high max_buffer_size)
+      else
+        let range = Int63.to_int_exn range in
+        match t.window with
+        | Some b ->
+            let low_buf, high_buf =
+              Int63.
+                ( div b.low_off Elt.encoded_sizeL,
+                  div b.high_off Elt.encoded_sizeL )
+            in
+            if low >= low_buf && high <= high_buf then
+              Log.debug (fun m ->
+                  m
+                    "Pre-existing buffer [%a, %a] encloses requested pre-fetch \
+                     [%a, %a]"
+                    Int63.pp low_buf Int63.pp high_buf Int63.pp low Int63.pp
+                    high)
+            else (
+              Log.warn (fun m ->
+                  m
+                    "Current buffer [%a, %a] insufficient. Prefetching in \
+                     range [%a, %a]"
+                    Int63.pp low_buf Int63.pp high_buf Int63.pp low Int63.pp
+                    high);
+              set_buffer t ~low ~high ~range)
+        | None ->
             Log.debug (fun m ->
-                m
-                  "Pre-existing buffer [%a, %a] encloses requested pre-fetch \
-                   [%a, %a]"
-                  Int63.pp low_buf Int63.pp high_buf Int63.pp low Int63.pp high)
-          else (
-            Log.warn (fun m ->
-                m
-                  "Current buffer [%a, %a] insufficient. Prefetching in range \
-                   [%a, %a]"
-                  Int63.pp low_buf Int63.pp high_buf Int63.pp low Int63.pp high);
-            set_buffer t ~low ~high)
-      | None ->
-          Log.debug (fun m ->
-              m "No existing buffer. Prefetching in range [%a, %a]" Int63.pp low
-                Int63.pp high);
-          set_buffer t ~low ~high
+                m "No existing buffer. Prefetching in range [%a, %a]" Int63.pp
+                  low Int63.pp high);
+            set_buffer t ~low ~high ~range
 end

@@ -21,6 +21,9 @@
 - Breaking: a file with an unsupported version raises `Index.Corrupted`
   instead of `Failure`. Callers that catch `Failure`, for instance to turn it
   into a result, see `Corrupted` instead (@balat)
+- Breaking: `Private.Fan.import` takes the sizes of the entries, of the data
+  file and of the fan-out, and a function that reads the fan-out instead of
+  the fan-out itself. It returns an error for an invalid fan-out (@balat)
 
 ## Fixed
 
@@ -40,6 +43,11 @@
   `Raw.Not_written`. A file with an unsupported version is closed. A
   file that becomes shorter than its header after it was opened raises
   `Corrupted` (@balat)
+- Validate the fan-out of the data files when they are opened: a fan-out
+  whose values decrease or point after the end of the data, or whose size is
+  not 8 times a power of 2, raises `Corrupted`. With a small `hash_size`,
+  older versions could write more than `2^hash_size` fans: such a fan-out is
+  replaced by a single fan (@balat)
 
 # 1.7.0 (2026-11-13)
 
