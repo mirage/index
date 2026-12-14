@@ -700,6 +700,43 @@ let prefetch_outside () =
       (10, Int63.of_int 10);
     ]
 
+(** The system calls check that the bytes they read or write are within the
+    buffer. *)
+let syscall_bounds () =
+  let path = Filename.temp_file "index" "syscalls" in
+  let fd = Unix.openfile path Unix.[ O_RDWR; O_CLOEXEC ] 0o600 in
+  Fun.protect ~finally:(fun () ->
+      Unix.close fd;
+      Sys.remove path)
+  @@ fun () ->
+  let fd_offset = Int63.zero in
+  let buffer = Bytes.create 8 in
+  List.iter
+    (fun (buffer_offset, length) ->
+      let name = Fmt.str "offset %d, length %d" buffer_offset length in
+      Alcotest.check_raises ("pread, " ^ name)
+        (Invalid_argument "Index_unix.Syscalls.pread") (fun () ->
+          ignore
+            (Index_unix.Syscalls.pread ~fd ~fd_offset ~buffer ~buffer_offset
+               ~length)))
+    [ (0, -1); (0, 9); (4, 5); (-1, 1); (9, 0); (0, max_int) ];
+  List.iter
+    (fun (buffer_offset, length) ->
+      let name = Fmt.str "offset %d, length %d" buffer_offset length in
+      Alcotest.check_raises ("pwrite, " ^ name)
+        (Invalid_argument "Index_unix.Syscalls.pwrite") (fun () ->
+          ignore
+            (Index_unix.Syscalls.pwrite ~fd ~fd_offset ~buffer ~buffer_offset
+               ~length)))
+    [ (0, -1); (0, 9); (4, 5); (-1, 1); (9, 0) ];
+  Alcotest.(check int)
+    "valid pread" 0
+    (Index_unix.Syscalls.pread ~fd ~fd_offset ~buffer ~buffer_offset:4 ~length:4);
+  Alcotest.(check int)
+    "valid pwrite" 4
+    (Index_unix.Syscalls.pwrite ~fd ~fd_offset ~buffer ~buffer_offset:4
+       ~length:4)
+
 let tests =
   [
     ("printer", `Quick, printer);
@@ -731,4 +768,5 @@ let tests =
     ("size of the fan-out at import", `Quick, import_fanout_size);
     ("size of the fan-out before its read", `Quick, fanout_size_before_read);
     ("pre-fetch outside the data", `Quick, prefetch_outside);
+    ("bounds of the system calls", `Quick, syscall_bounds);
   ]

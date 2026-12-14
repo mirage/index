@@ -48,6 +48,9 @@
   not 8 times a power of 2, raises `Corrupted`. With a small `hash_size`,
   older versions could write more than `2^hash_size` fans: such a fan-out is
   replaced by a single fan (@balat)
+- The `pread` and `pwrite` stubs of `Index_unix.Syscalls` raise
+  `Invalid_argument` when the range is not within the buffer, like
+  `Unix.read` and `Unix.write` (@balat)
 
 # 1.7.0 (2026-11-13)
 
