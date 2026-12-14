@@ -39,6 +39,8 @@ module IO : Index.Platform.IO = struct
     mutable flushed : int63;
     mutable fan_size : int63;
     readonly : bool;
+    log_entry_size : int option;
+        (** The size of the entries, if the file is a log. See [check_size]. *)
     buf : Buffer.t;
     flush_callback : unit -> unit;
   }
@@ -87,13 +89,17 @@ module IO : Index.Platform.IO = struct
   let read t ~off ~len buf =
     let off = t.header ++ off in
     let end_of_value = off ++ Int63.of_int len in
-    if not t.readonly then
-      assert (
-        let total_length = t.flushed ++ Int63.of_int (Buffer.length t.buf) in
-        (* NOTE: we don't require that [end_of_value <= total_length] in order
-           to support short reads on read-write handles (see comment about this
-           case below). *)
-        off <= total_length);
+    (if not t.readonly then
+       let total_length = t.flushed ++ Int63.of_int (Buffer.length t.buf) in
+       (* NOTE: we don't require that [end_of_value <= total_length] in order
+          to support short reads on read-write handles (see comment about this
+          case below). *)
+       if off > total_length then
+         raise
+           (Index.Corrupted
+              (Fmt.str "%s: read at offset %a, after the end of the data (%a)"
+                 t.file Int63.pp (off -- t.header) Int63.pp
+                 (total_length -- t.header))));
 
     if t.readonly || end_of_value <= t.flushed then
       (* Value is entirely on disk *)
@@ -105,7 +111,11 @@ module IO : Index.Platform.IO = struct
       let read_from_disk =
         if requested_from_disk > 0 then (
           let read = Raw.unsafe_read t.raw ~off ~len:requested_from_disk buf in
-          assert (read = requested_from_disk);
+          if read <> requested_from_disk then
+            raise
+              (Index.Corrupted
+                 (Fmt.str "%s: read %d bytes at offset %a instead of %d" t.file
+                    read Int63.pp (off -- t.header) requested_from_disk));
           read)
         else 0
       in
@@ -126,17 +136,47 @@ module IO : Index.Platform.IO = struct
 
   let offset t = t.offset
 
+  (* [read_header t f] is [f ()], which reads the header or the fan of [t]. If
+     the file was truncated, it raises [Index.Corrupted]. *)
+  let read_header t f =
+    try f ()
+    with Raw.Not_written ->
+      raise
+        (Index.Corrupted
+           (Fmt.str "%s: the file ends before the end of its header" t.file))
+
   let get_generation t =
-    let i = Raw.Generation.get t.raw in
+    let i = read_header t (fun () -> Raw.Generation.get t.raw) in
     Log.debug (fun m -> m "get_generation: %a" Int63.pp i);
     i
 
-  let get_fanout t = Raw.Fan.get t.raw
-  let get_fanout_size t = Raw.Fan.get_size t.raw
+  (* [t.fan_size] was checked when the file was opened. *)
+  let get_fanout t =
+    read_header t (fun () -> Raw.Fan.get ~size:(Int63.to_int t.fan_size) t.raw)
+
+  let get_fanout_size t = t.fan_size
 
   let set_fanout t buf =
     assert (Int63.(equal (of_int (String.length buf)) t.fan_size));
     Raw.Fan.set t.raw buf
+
+  (* [last_complete_entry ~entry_size n] is the end of the last complete entry
+     of [entry_size] bytes in [n] bytes of entries. *)
+  let last_complete_entry ~entry_size n =
+    n -- Int63.rem n (Int63.of_int entry_size)
+
+  (* [recover_log file ~entry_size ~offset ~available] is the end of the last
+     complete entry in the [available] bytes of data of the log [file], whose
+     header announces [offset] bytes. *)
+  let recover_log file ~entry_size ~offset ~available =
+    let recovered = last_complete_entry ~entry_size available in
+    Log.warn (fun l ->
+        l
+          "%s: the header announces %a bytes of entries, but the file holds %a \
+           bytes of data. The last entries were probably lost in a crash: only \
+           the first %a bytes are used."
+          file Int63.pp offset Int63.pp available Int63.pp recovered);
+    recovered
 
   module Header = struct
     type header = { offset : int63; generation : int63 }
@@ -146,7 +186,31 @@ module IO : Index.Platform.IO = struct
         Int63.pp generation
 
     let get t =
-      let Raw.Header.{ offset; generation; _ } = Raw.Header.get t.raw in
+      let Raw.Header.{ offset; generation; _ } =
+        read_header t (fun () -> Raw.Header.get t.raw)
+      in
+      let offset =
+        match t.log_entry_size with
+        | None -> offset
+        | Some entry_size ->
+            let available = Raw.size t.raw -- t.header in
+            if
+              Int63.compare offset Int63.zero < 0
+              || Int63.compare available Int63.zero < 0
+            then
+              raise
+                (Index.Corrupted
+                   (Fmt.str
+                      "%s: the header announces %a bytes of entries, but the \
+                       file holds %a bytes of data"
+                      t.file Int63.pp offset Int63.pp available))
+            else if Int63.compare offset available <= 0 then offset
+            else if
+              Int63.equal t.offset (last_complete_entry ~entry_size available)
+            then (* [check_size] or a previous call already warned. *)
+              t.offset
+            else recover_log t.file ~entry_size ~offset ~available
+      in
       t.offset <- offset;
       let headers = { offset; generation } in
       Log.debug (fun m -> m "[%s] get_headers: %a" t.file pp headers);
@@ -221,24 +285,94 @@ module IO : Index.Platform.IO = struct
 
   let () = assert (String.length current_version = 8)
 
-  let v_instance ?(flush_callback = fun () -> ()) ~readonly ~fan_size ~offset
-      file raw =
-    let eight = Int63.of_int 8 in
-    let header = eight ++ eight ++ eight ++ eight ++ fan_size in
+  (* The header holds the offset, the version, the generation and the size
+     of the fan, on 8 bytes each, then the fan. *)
+  let header_fields_size = Int63.of_int 32
+  let header_size ~fan_size = header_fields_size ++ fan_size
+
+  (* [check_size ?log_entry_size file raw ~fan_size ~offset] is the offset of
+     [file], after a check that the file holds the fan and the data that its
+     header announces.
+
+     The last entries of a log can be lost in a crash, after its header was
+     written. So if [file] is a log of entries of [log_entry_size] bytes, and
+     holds less data than announced, the result is the end of its last
+     complete entry. In the other cases of a file too short, [check_size]
+     raises [Index.Corrupted]. *)
+  let check_size ?log_entry_size file raw ~fan_size ~offset =
+    let size = Raw.size raw in
+    let corrupted () =
+      raise
+        (Index.Corrupted
+           (Fmt.str
+              "%s: the header announces a fan of %a bytes and %a bytes of \
+               data, but the file holds %a bytes"
+              file Int63.pp fan_size Int63.pp offset Int63.pp size))
+    in
+    (* The values of the header may be anything: compare them with
+       subtractions of the size of the file only, so that the results stay
+       exact. *)
+    if
+      Int63.compare fan_size Int63.zero < 0
+      || Int63.compare offset Int63.zero < 0
+      || Int63.compare fan_size (size -- header_fields_size) > 0
+      || Int63.compare fan_size (Int63.of_int Sys.max_string_length) > 0
+    then corrupted ()
+    else
+      let available = size -- header_fields_size -- fan_size in
+      if Int63.compare offset available <= 0 then offset
+      else
+        match log_entry_size with
+        | None -> corrupted ()
+        | Some entry_size -> recover_log file ~entry_size ~offset ~available
+
+  (* [check_header ?log_entry_size file raw] is the size of the fan of [file]
+     and the offset of its data, after [check_size]. It raises [Raw.Not_written]
+     if [file] is shorter than the header, and [Index.Corrupted] if its version
+     is not supported. *)
+  let check_header ?log_entry_size file raw =
+    let version = Raw.Version.get raw in
+    if version <> current_version then
+      raise
+        (Index.Corrupted
+           (Fmt.str "%s: unsupported version %s (current version is %s)" file
+              version current_version));
+    let offset = Raw.Offset.get raw in
+    let fan_size = Raw.Fan.get_size raw in
+    (fan_size, check_size ?log_entry_size file raw ~fan_size ~offset)
+
+  (* [close_on_error raw f] is [f ()]. If [f ()] raises an exception, [raw] is
+     closed before the exception is raised again. *)
+  let close_on_error raw f =
+    match f () with
+    | x -> x
+    | exception e ->
+        let bt = Printexc.get_raw_backtrace () in
+        (try Raw.close raw
+         with Unix.Unix_error (err, _, _) ->
+           Log.err (fun l ->
+               l "Cannot close a file after an error: %s"
+                 (Unix.error_message err)));
+        Printexc.raise_with_backtrace e bt
+
+  let v_instance ?(flush_callback = fun () -> ()) ?log_entry_size ~readonly
+      ~fan_size ~offset file raw =
+    let header = header_size ~fan_size in
     {
       header;
       file;
       offset;
       raw;
       readonly;
+      log_entry_size;
       fan_size;
       buf = Buffer.create (if readonly then 0 else 4 * 1024);
       flushed = header ++ offset;
       flush_callback;
     }
 
-  let v ?flush_callback ~fresh ~generation ~fan_size file =
-    let v = v_instance ?flush_callback ~readonly:false file in
+  let v ?flush_callback ?log_entry_size ~fresh ~generation ~fan_size file =
+    let v = v_instance ?flush_callback ?log_entry_size ~readonly:false file in
     mkdir (Filename.dirname file);
     let header =
       { Raw.Header.offset = Int63.zero; version = current_version; generation }
@@ -247,46 +381,58 @@ module IO : Index.Platform.IO = struct
     | false ->
         let x = Unix.openfile file Unix.[ O_CREAT; O_CLOEXEC; O_RDWR ] 0o644 in
         let raw = Raw.v x in
+        close_on_error raw @@ fun () ->
         Raw.Header.set raw header;
         Raw.Fan.set_size raw fan_size;
         v ~fan_size ~offset:Int63.zero raw
-    | true ->
+    | true -> (
         let x = Unix.openfile file Unix.[ O_EXCL; O_CLOEXEC; O_RDWR ] 0o644 in
         let raw = Raw.v x in
-        if fresh then (
+        close_on_error raw @@ fun () ->
+        let reset () =
           Raw.Header.set raw header;
           Raw.Fan.set_size raw fan_size;
           Raw.fsync raw;
-          v ~fan_size ~offset:Int63.zero raw)
+          v ~fan_size ~offset:Int63.zero raw
+        in
+        if fresh then reset ()
         else
-          let version = Raw.Version.get raw in
-          if version <> current_version then
-            Fmt.failwith "Io.v: unsupported version %s (current version is %s)"
-              version current_version;
+          match check_header ?log_entry_size file raw with
+          | exception Raw.Not_written ->
+              (* The file was created just before a crash, and has no
+                 entry. *)
+              Log.warn (fun l ->
+                  l
+                    "%s: the file holds %a bytes, less than its header. It was \
+                     probably created just before a crash: it is reset to an \
+                     empty file."
+                    file Int63.pp (Raw.size raw));
+              reset ()
+          | fan_size, offset ->
+              if not (Int63.equal offset (Raw.Offset.get raw)) then (
+                Log.warn (fun l -> l "%s: fixing the header" file);
+                Raw.Offset.set raw offset;
+                Raw.fsync raw);
+              v ~fan_size ~offset raw)
 
-          let offset = Raw.Offset.get raw in
-          let fan_size = Raw.Fan.get_size raw in
-          v ~fan_size ~offset raw
-
-  let v_readonly file =
-    let v = v_instance ~readonly:true file in
+  let v_readonly ?log_entry_size file =
+    let v = v_instance ?log_entry_size ~readonly:true file in
     mkdir (Filename.dirname file);
     try
       let x = Unix.openfile file Unix.[ O_EXCL; O_CLOEXEC; O_RDONLY ] 0o644 in
       let raw = Raw.v x in
-      try
-        let version = Raw.Version.get raw in
-        if version <> current_version then
-          Fmt.failwith "Io.v: unsupported version %s (current version is %s)"
-            version current_version;
-        let offset = Raw.Offset.get raw in
-        let fan_size = Raw.Fan.get_size raw in
-        Ok (v ~fan_size ~offset raw)
-      with Raw.Not_written ->
-        (* The readonly instance cannot read a file that does not have a
-           header.*)
-        Raw.close raw;
-        Error `No_file_on_disk
+      match
+        close_on_error raw (fun () ->
+            match check_header ?log_entry_size file raw with
+            | fan_size, offset -> Ok (v ~fan_size ~offset raw)
+            | exception Raw.Not_written -> Error `No_header)
+      with
+      | Ok io -> Ok io
+      | Error `No_header ->
+          (* A file without a header has no entry: a read-write instance may
+             be creating it. *)
+          Raw.close raw;
+          Error `No_file_on_disk
     with
     | Unix.Unix_error (Unix.ENOENT, _, _) ->
         (* The readonly instance cannot open a non existing file. *)
@@ -296,6 +442,7 @@ module IO : Index.Platform.IO = struct
   let exists = Sys.file_exists
   let size { raw; _ } = (Raw.fstat raw).st_size
   let size_header t = t.header |> Int63.to_int
+  let path t = t.file
 
   module Lock = struct
     type t = { path : string; fd : Unix.file_descr }

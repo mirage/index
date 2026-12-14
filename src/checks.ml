@@ -14,14 +14,14 @@ module Make (K : Data.Key) (V : Data.Value) (Platform : Platform_args) = struct
     let page_size = Int63.of_int (Entry.encoded_size * 1000)
 
     let iter ?min ?max f =
-      iter ?min ?max ~page_size (fun ~off ~buf ~buf_off ->
+      iter ?min ?max ~page_size ~elt_size:Entry.encoded_size
+        (fun ~off ~buf ~buf_off ->
           let entry = Entry.decode buf buf_off in
-          f off entry;
-          Entry.encoded_size)
+          f off entry)
 
     let read_entry io off =
       let buf = Bytes.create Entry.encoded_size in
-      let (_ : int) = IO.read io ~off ~len:Entry.encoded_size buf in
+      read_exactly io ~off ~len:Entry.encoded_size buf;
       Entry.decode (Bytes.unsafe_to_string buf) 0
   end
 
@@ -62,30 +62,42 @@ module Make (K : Data.Key) (V : Data.Value) (Platform : Platform_args) = struct
 
     type t = { entry_size : size; files : files } [@@deriving repr]
 
-    let with_io : type a. string -> (IO.t -> a) -> a option =
-     fun path f ->
-      match IO.v path with
+    let with_io :
+        type a. ?log_entry_size:int -> string -> (IO.t -> a) -> a option =
+     fun ?log_entry_size path f ->
+      match IO.v ?log_entry_size path with
       | Error `No_file_on_disk -> None
       | Ok io ->
-          let a = f io in
-          IO.close io;
-          Some a
+          Some (Fun.protect ~finally:(fun () -> IO.close io) (fun () -> f io))
 
-    let io path =
-      with_io path @@ fun io ->
-      let IO.Header.{ offset; generation } = IO.Header.get io in
-      let fanout_size = Bytes (IO.get_fanout_size io) in
-      let size = Bytes (IO.size io |> Int63.of_int) in
-      let offset = Int63.to_int64 offset in
-      let generation = Int63.to_int64 generation in
-      { size; offset; generation; fanout_size }
+    (* [io ?level ?log_entry_size path] is the description of the file [path],
+       or [None] if there is no such file. [log_entry_size] tells that the file
+       is a log, which is read up to its last complete entry. If the file is
+       corrupted, [io] logs the error at [level], [Error] by default. *)
+    let io ?(level = Logs.Error) ?log_entry_size path =
+      match
+        with_io ?log_entry_size path @@ fun io ->
+        let IO.Header.{ offset; generation } = IO.Header.get io in
+        let fanout_size = Bytes (IO.get_fanout_size io) in
+        let size = Bytes (IO.size io |> Int63.of_int) in
+        let offset = Int63.to_int64 offset in
+        let generation = Int63.to_int64 generation in
+        { size; offset; generation; fanout_size }
+      with
+      | io -> io
+      | exception Io.Corrupted msg ->
+          Log.msg level (fun l -> l "%s" msg);
+          None
 
     let run ~root =
       Logs.app (fun f -> f "Getting statistics for store: `%s'@," root);
       let data = io (Layout.data ~root) in
-      let log = io (Layout.log ~root) in
-      let log_async = io (Layout.log_async ~root) in
-      let merge = io (Layout.merge ~root) in
+      let log_entry_size = Entry.encoded_size in
+      let log = io ~log_entry_size (Layout.log ~root) in
+      let log_async = io ~log_entry_size (Layout.log_async ~root) in
+      (* A merge in progress may not have written the fan or the data that the
+         header of its file announces. *)
+      let merge = io ~level:Logs.Warning (Layout.merge ~root) in
       let lock =
         IO.Lock.pp_dump (Layout.lock ~root)
         |> Option.map (fun f ->
@@ -111,7 +123,9 @@ module Make (K : Data.Key) (V : Data.Value) (Platform : Platform_args) = struct
       List.init window_size (fun i ->
           let index = i - context in
           Int63.(add central_offset (mul (of_int index) encoded_sizeL)))
-      |> List.filter (fun off -> Int63.compare off Int63.zero >= 0)
+      |> List.filter (fun off ->
+             Int63.compare off Int63.zero >= 0
+             && Int63.compare (Int63.add off encoded_sizeL) (IO.offset io) <= 0)
       |> List.map (fun off ->
              let entry = IO.read_entry io off in
              let highlight =

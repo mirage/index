@@ -37,7 +37,12 @@ let check_export_size fan =
 
 let check_export fan =
   let exported = Fan.export fan in
-  let imported = Fan.import ~hash_size exported in
+  let imported =
+    Fan.import ~hash_size ~entry_size ~data_size:Int63.max_int
+      ~size:(Int63.of_int (String.length exported))
+      (fun () -> exported)
+    |> Result.get_ok
+  in
   check_eq ~eq:Fan.equal imported fan
 
 let check_updates (fan, updates) =

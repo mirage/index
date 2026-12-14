@@ -24,10 +24,10 @@ module Make (IO : Io.S) (Key : Data.Key) (Value : Data.Value) = struct
 
     let iter_keys ?min f =
       let page_size = Int63.(mul Entry.encoded_sizeL (of_int 1_000)) in
-      iter ~page_size ?min (fun ~off ~buf ~buf_off ->
+      iter ~page_size ~elt_size:Entry.encoded_size ?min
+        (fun ~off ~buf ~buf_off ->
           let key, _ = Entry.decode_key buf buf_off in
-          f off key;
-          Entry.encoded_size)
+          f off key)
   end
 
   module Scratch = struct
@@ -69,16 +69,14 @@ module Make (IO : Io.S) (Key : Data.Key) (Value : Data.Value) = struct
 
   let key_of_offset t (scratch : Scratch.t) off =
     let len = Key.encoded_size in
-    let r = IO.read t.io ~off ~len scratch.buffer in
-    assert (r = len);
+    IO.read_exactly t.io ~off ~len scratch.buffer;
     fst (Entry.decode_key (Bytes.unsafe_to_string scratch.buffer) 0)
 
   (* [entry_of_offset ~kept t scratch off] is the entry at [off]. [kept] tells
      whether the caller may keep its key after [scratch] is reused. *)
   let entry_of_offset ~kept t (scratch : Scratch.t) off =
     let len = Entry.encoded_size in
-    let r = IO.read t.io ~off ~len scratch.buffer in
-    assert (r = Entry.encoded_size);
+    IO.read_exactly t.io ~off ~len scratch.buffer;
     let s =
       if kept && Value.encoded_size = 0 then
         (* The scratch buffer then holds exactly one key, which [Key.decode]

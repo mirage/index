@@ -1,3 +1,57 @@
+# Unreleased
+
+## Added
+
+- Add the exception `Index.Corrupted`, raised when a file of an index does
+  not match its header: the file is shorter than its header says, its data is
+  not made of whole entries, or a read goes past the end of the data. `v`,
+  `sync`, `find`, `mem`, `iter` and `filter` can raise it. A merge raises
+  it in its own thread: `Private.await` returns it, but `replace`, `merge`
+  and `try_merge` do not wait for the merge, so it is only an uncaught
+  exception of the thread. They raise it directly when the merge cannot
+  start. Its message starts with the path of the file (@balat)
+
+## Changed
+
+- Breaking: `Platform.IO` requires a `path` function, for the messages of
+  `Corrupted`, and its `v` and `v_readonly` functions take an optional
+  `log_entry_size` argument, for the recovery of logs (@balat)
+- Breaking: `Private.Io.Extend.iter` takes the size of the elements, and its
+  callback no longer returns it (@balat)
+- Breaking: a file with an unsupported version raises `Index.Corrupted`
+  instead of `Failure`. Callers that catch `Failure`, for instance to turn it
+  into a result, see `Corrupted` instead (@balat)
+- Breaking: `Private.Fan.import` takes the sizes of the entries, of the data
+  file and of the fan-out, and a function that reads the fan-out instead of
+  the fan-out itself. It returns an error for an invalid fan-out (@balat)
+
+## Fixed
+
+- A corrupted file raises `Corrupted`, instead of failing an assertion or
+  being merged with the bytes that could not be read. A read-only `sync`
+  that fails leaves the instance usable: the next `sync` loads the files
+  again. `v` closes its files and releases its lock when it fails, and
+  `close` also closes the `log_async` file (@balat)
+- `Index_unix` checks, when it opens a file, that the file holds the fan and
+  the data that its header announces. Otherwise, a data file raises
+  `Corrupted` at once, instead of failing at the first read. A log can lose
+  its last entries in a crash, after its header was written: it is now
+  opened with its complete entries, with a warning, and a read-write
+  instance fixes its header. `index-fsck stat` shows the recovered logs
+  too. A file shorter than its header, created just before a crash, is
+  seen as empty, and a read-write instance resets it, instead of raising
+  `Raw.Not_written`. A file with an unsupported version is closed. A
+  file that becomes shorter than its header after it was opened raises
+  `Corrupted` (@balat)
+- Validate the fan-out of the data files when they are opened: a fan-out
+  whose values decrease or point after the end of the data, or whose size is
+  not 8 times a power of 2, raises `Corrupted`. With a small `hash_size`,
+  older versions could write more than `2^hash_size` fans: such a fan-out is
+  replaced by a single fan (@balat)
+- The `pread` and `pwrite` stubs of `Index_unix.Syscalls` raise
+  `Invalid_argument` when the range is not within the buffer, like
+  `Unix.read` and `Unix.write` (@balat)
+
 # 1.7.0 (2026-11-13)
 
 ## Added
