@@ -1,3 +1,10 @@
+# Unreleased
+
+## Fixed
+
+- Fix the tests with Dune 3.26, which no longer accepts a directory as a file
+  target (#408, @Alizter)
+
 # 1.7.0 (2026-11-13)
 
 ## Added
